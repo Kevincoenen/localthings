@@ -1,0 +1,92 @@
+name: Sync upstream release with homelab patches
+
+# Builds a patched release for every new upstream release of
+# mbillow/localthings: the upstream tag plus the patches in .kc/, tagged
+# <upstream tag>-kc1 and published with the same localthings.zip asset that
+# upstream's release.yml builds (HACS installs from it, see hacs.json).
+# A patch that no longer applies fails the run, which GitHub reports by email.
+
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: "Upstream tag to build (default: latest upstream release)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: kc-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      UPSTREAM: mbillow/localthings
+    steps:
+      - name: Checkout the kc branch
+        uses: actions/checkout@v4
+        with:
+          ref: kc
+          fetch-depth: 0
+
+      - name: Determine upstream tag
+        id: tag
+        run: |
+          tag="${{ github.event.inputs.upstream_tag }}"
+          if [ -z "$tag" ]; then
+            tag=$(gh api "repos/$UPSTREAM/releases/latest" --jq .tag_name)
+          fi
+          kc_tag="${tag}-kc1"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "kc_tag=$kc_tag" >> "$GITHUB_OUTPUT"
+          if gh release view "$kc_tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $kc_tag already exists, nothing to do."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Building $kc_tag from upstream $tag."
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Apply patches to the upstream tag
+        if: steps.tag.outputs.skip == 'false'
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+          KC_TAG: ${{ steps.tag.outputs.kc_tag }}
+        run: |
+          git remote add upstream "https://github.com/$UPSTREAM.git"
+          git fetch --quiet upstream "refs/tags/$TAG:refs/tags/$TAG"
+          cp -r .kc /tmp/kc
+          git checkout --quiet --detach "$TAG"
+          for p in /tmp/kc/*.patch; do
+            echo "Applying $(basename "$p")"
+            git apply --check "$p"
+            git apply "$p"
+          done
+          version="${KC_TAG#v}"
+          jq --arg v "$version" '.version = $v' custom_components/localthings/manifest.json > manifest.tmp
+          mv manifest.tmp custom_components/localthings/manifest.json
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit --quiet -am "Homelab patches on top of $TAG"
+          git tag "$KC_TAG"
+          git push --quiet origin "refs/tags/$KC_TAG"
+
+      - name: Build zip and publish release
+        if: steps.tag.outputs.skip == 'false'
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+          KC_TAG: ${{ steps.tag.outputs.kc_tag }}
+        run: |
+          (cd custom_components/localthings && zip -qr "$GITHUB_WORKSPACE/localthings.zip" . -x '__pycache__/*' '*/__pycache__/*' '*.pyc')
+          notes="Upstream $TAG (https://github.com/$UPSTREAM/releases/tag/$TAG) with homelab patches:"
+          for p in /tmp/kc/*.patch; do notes="$notes
+          - $(basename "$p")"; done
+          gh release create "$KC_TAG" localthings.zip --repo "$GITHUB_REPOSITORY" \
+            --title "$KC_TAG" --notes "$notes" --latest
