@@ -1,8 +1,8 @@
 diff --git a/custom_components/localthings/probing.py b/custom_components/localthings/probing.py
-index d247355..f2a1399 100644
+index c2a3f3e1..f9ac88a4 100644
 --- a/custom_components/localthings/probing.py
 +++ b/custom_components/localthings/probing.py
-@@ -574,9 +574,66 @@ def moved_secure_port(
+@@ -574,6 +574,20 @@ def moved_secure_port(
              return current
      except Exception as exc:
          _LOGGER.debug("ClientHello probe during port rediscovery on %s failed: %s", host, exc)
@@ -21,6 +21,10 @@ index d247355..f2a1399 100644
 +    except Exception as exc:
 +        _LOGGER.debug("full-range sweep during port rediscovery on %s failed: %s", host, exc)
      return None
+ 
+ 
+@@ -591,6 +605,49 @@ def answering_secure_ports(host: str, skip: tuple[int, ...]) -> list[int]:
+     return [p for p in live if p not in skip and p != MULTICAST_SECURE_PORT]
  
  
 +def _full_range_sweep(host: str, skip: tuple[int, ...]) -> list[int]:
