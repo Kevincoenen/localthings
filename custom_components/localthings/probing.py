@@ -574,6 +574,20 @@ def moved_secure_port(
             return current
     except Exception as exc:
         _LOGGER.debug("ClientHello probe during port rediscovery on %s failed: %s", host, exc)
+    # LOCAL PATCH (homelab 2026-12-17): AV boards (e.g. HW-Q990B soundbar) bind
+    # their DTLS socket to a random high port and only answer there. Across
+    # VLANs the multicast advertisement never arrives, so sweep the full UDP
+    # range once and confirm the hit with the regular ClientHello probe.
+    try:
+        for port in _full_range_sweep(host, skip):
+            live = _clienthello_scan(host, [port], port)
+            if port in live:
+                _LOGGER.info("port on %s moved via full-range sweep: %s", host, port)
+                return port
+        if include_current and current in _clienthello_scan(host, [current], current):
+            return current
+    except Exception as exc:
+        _LOGGER.debug("full-range sweep during port rediscovery on %s failed: %s", host, exc)
     return None
 
 
@@ -589,6 +603,49 @@ def answering_secure_ports(host: str, skip: tuple[int, ...]) -> list[int]:
         _LOGGER.debug("ClientHello probe on %s failed: %s", host, exc)
         return []
     return [p for p in live if p not in skip and p != MULTICAST_SECURE_PORT]
+
+
+def _full_range_sweep(host: str, skip: tuple[int, ...]) -> list[int]:
+    """LOCAL PATCH: UDP ports on `host` that answer a bare DTLS ClientHello.
+
+    Sends one ClientHello to every port 1024-65535 (about 3 s at the pacing
+    below) and returns the source ports of all replies, minus `skip`.
+    """
+    import os
+    import struct
+
+    suites = bytes.fromhex("c0a8c0ae00ff")
+    body = b"\xfe\xfd" + os.urandom(32) + b"\x00\x00" + struct.pack(">H", len(suites)) + suites + b"\x01\x00"
+    handshake = (
+        b"\x01" + len(body).to_bytes(3, "big") + b"\x00\x00" + b"\x00\x00\x00"
+        + len(body).to_bytes(3, "big") + body
+    )
+    packet = b"\x16\xfe\xff" + b"\x00" * 8 + struct.pack(">H", len(handshake)) + handshake
+    found: list[int] = []
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.setblocking(False)
+
+        def drain() -> None:
+            while True:
+                try:
+                    _, addr = sock.recvfrom(4096)
+                except (BlockingIOError, ConnectionRefusedError, OSError):
+                    return
+                if addr[0] == host and addr[1] not in skip and addr[1] not in found:
+                    found.append(addr[1])
+
+        for port in range(1024, 65536):
+            with contextlib.suppress(BlockingIOError, ConnectionRefusedError, OSError):
+                sock.sendto(packet, (host, port))
+            if port % 500 == 0:
+                drain()
+                time.sleep(0.02)
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            drain()
+            time.sleep(0.1)
+    _LOGGER.debug("full-range sweep of %s: replies from %s", host, found)
+    return found
 
 
 def _read_plaintext_identity(host: str, port: int) -> PlaintextIdentity | None:
